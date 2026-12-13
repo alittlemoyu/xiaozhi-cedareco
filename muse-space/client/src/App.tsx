@@ -77,6 +77,15 @@ type PondView = {
     disasters?: { name: string; count: number; first_day?: number; notes?: string[] }[];
   };
   annals: { total: number; timeline: string[] };
+  awayLog: {
+    id: number;
+    realDate: string;
+    pondDay: number;
+    kind: "advance" | "paused";
+    text: string;
+    createdAt: string;
+  }[];
+  lastAutoAdvanceDate: string | null;
 };
 
 const SERIF = "'Noto Serif SC','Songti SC','STSong',serif";
@@ -600,6 +609,45 @@ export function App() {
             </div>
           </section>
         )}
+
+        {/* away log: days the pond lived on its own. Display only —
+            viewing this page never marks entries seen for Yunzhi. */}
+        <section aria-label="你不在的时候" className="mt-7">
+          <h2 className="text-base font-semibold text-[var(--text)]" style={{ fontFamily: SERIF }}>
+            你不在的时候
+          </h2>
+          <p className="mt-1 text-sm text-[var(--dim)]">
+            池塘每天清晨自己过一天，待决策时停下来等小芷。
+            {view.awayLog.length > 0
+              ? "下面是她还没读到的日子，页面上看过不会替她标记已读。"
+              : "她不在时发生的事，会记在这里等她回来读。"}
+          </p>
+          {view.awayLog.length > 0 && (
+            <ol className="mt-3 space-y-4">
+              {view.awayLog.map((entry) => (
+                <li
+                  key={entry.id}
+                  className={
+                    entry.kind === "paused"
+                      ? "rounded-2xl border border-amber-500/40 bg-amber-500/10 px-4 py-3"
+                      : "border-l-2 border-[var(--border)] pl-4"
+                  }
+                >
+                  <p className="text-sm text-[var(--dim)]">
+                    {entry.realDate} · 池塘第 {entry.pondDay} 天
+                    {entry.kind === "paused" ? " · 暂停，等小芷决策" : ""}
+                  </p>
+                  <p
+                    className="mt-1 whitespace-pre-wrap text-[15px] leading-7 text-[var(--text)]"
+                    style={{ fontFamily: SERIF }}
+                  >
+                    {entry.text}
+                  </p>
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
 
         {/* Yunzhi's command */}
         <section aria-label="小芷的指令" className="mt-6">

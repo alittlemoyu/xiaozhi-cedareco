@@ -9,19 +9,21 @@
 // by looking at the water, not at a number.
 
 import {
-  defineAction,
-  z,
-  type ActionsModule,
-  type Ctx,
+defineAction,
+z,
+type ActionsModule,
+type Ctx,
 } from "@hatch/space-sdk";
-import { and, eq, lt } from "drizzle-orm";
+import { and, asc, eq, isNull, lt, lte, sql } from "drizzle-orm";
+import type { BatchItem } from "drizzle-orm/batch";
 import { createPond, type Pond } from "./pond";
+import { diffDays, runAutoAdvance } from "./autoAdvance";
 import {
-  blockedSegment,
-  mapHumanPayload,
-  scrubDeep,
-  scrubText,
-  type HumanAction,
+blockedSegment,
+mapHumanPayload,
+scrubDeep,
+scrubText,
+type HumanAction,
 } from "./guards";
 import * as schema from "./schema";
 
@@ -78,6 +80,9 @@ async function loadOrCreateRow(ctx: Ctx): Promise<PondRow> {
       seed,
       createdDate,
       saveText: JSON.stringify(pond.save()),
+      // Auto-advance starts the day after creation; the creation day
+      // itself is Yunzhi's to observe by hand.
+      lastAutoAdvanceDate: createdDate,
       version: 0,
       updatedAt: new Date(),
     })
@@ -196,28 +201,66 @@ async function runWrite<T>(
 
 const looseRecord = z.record(z.string(), z.any());
 
+const awayEntrySchema = z.object({
+  id: z.number(),
+  realDate: z.string(),
+  pondDay: z.number(),
+  kind: z.enum(["advance", "paused"]),
+  text: z.string(),
+  createdAt: z.string(),
+});
+type AwayEntry = z.infer<typeof awayEntrySchema>;
+
 const viewSchema = z.object({
   pondName: z.string(),
   state: looseRecord,
   codex: looseRecord,
   folio: looseRecord,
   annals: looseRecord,
+  // Unread "你不在的时候" entries, oldest first. Reading the view (or
+  // opening the page) never marks them seen — only markAwayLogSeen does.
+  awayLog: z.array(awayEntrySchema),
+  lastAutoAdvanceDate: z.string().nullable(),
 });
 type PondView = z.infer<typeof viewSchema>;
 
-function buildView(pond: Pond, pondName: string): PondView {
+async function loadUnreadAwayLog(ctx: Ctx): Promise<AwayEntry[]> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db
+    .select()
+    .from(schema.awayLog)
+    .where(isNull(schema.awayLog.seenAt))
+    .orderBy(asc(schema.awayLog.id));
+  return rows.map((r) => ({
+    id: r.id,
+    realDate: r.realDate,
+    pondDay: r.pondDay,
+    kind: r.kind,
+    text: r.text,
+    createdAt: r.createdAt.toISOString(),
+  }));
+}
+
+async function buildView(
+  ctx: Ctx,
+  pond: Pond,
+  pondName: string,
+  lastAutoAdvanceDate: string | null,
+): Promise<PondView> {
   return {
     pondName,
     state: scrubDeep(pond.state()) as Record<string, unknown>,
     codex: scrubDeep(pond.codex()) as Record<string, unknown>,
     folio: scrubDeep(pond.folio()) as Record<string, unknown>,
     annals: scrubDeep(pond.annals()) as Record<string, unknown>,
+    awayLog: await loadUnreadAwayLog(ctx),
+    lastAutoAdvanceDate,
   };
 }
 
 async function readViewLocked(ctx: Ctx): Promise<PondView> {
   const row = await loadOrCreateRow(ctx);
-  return buildView(restore(row), row.pondName);
+  return buildView(ctx, restore(row), row.pondName, row.lastAutoAdvanceDate);
 }
 
 const requestIdField = z.string().trim().min(8).max(64).optional();
@@ -234,7 +277,7 @@ const humanActionEnum = z.enum([
 export const Actions = {
   getPondView: defineAction({
     description:
-      "读取小芷的池塘当前全貌（已过滤评分）：池塘名、状态（天数/季节/天气/环境/种群/定居者/灾害/待决策/观察叙事）、图鉴、万物志、年鉴。不推进时间。",
+      "读取小芷的池塘当前全貌（已过滤评分）：池塘名、状态（天数/季节/天气/环境/种群/定居者/灾害/待决策/观察叙事）、图鉴、万物志、年鉴，以及未读的「你不在的时候」awayLog（池塘每天清晨自动过一天的记录，含人类协作通知；读它不会标记已读，读完请调 markAwayLogSeen）。不推进时间。",
     request: z.object({}),
     response: viewSchema,
     async handler(ctx): Promise<PondView> {
@@ -272,7 +315,10 @@ export const Actions = {
           );
           const text = scrubText(result);
           return {
-            value: { text, view: buildView(pond, row.pondName) },
+            value: {
+              text,
+              view: await buildView(ctx, pond, row.pondName, row.lastAutoAdvanceDate),
+            },
             stored: { text },
           };
         },
@@ -318,7 +364,10 @@ export const Actions = {
           );
           const clean = scrubDeep(result) as Record<string, unknown>;
           return {
-            value: { result: clean, view: buildView(pond, row.pondName) },
+            value: {
+              result: clean,
+              view: await buildView(ctx, pond, row.pondName, row.lastAutoAdvanceDate),
+            },
             stored: { result: clean },
           };
         },
@@ -358,13 +407,185 @@ export const Actions = {
           return {
             value: {
               pondName: args.name,
-              view: buildView(restore(row), args.name),
+              view: await buildView(ctx, restore(row), args.name, row.lastAutoAdvanceDate),
             },
             stored: { pondName: args.name },
           };
         },
         async (stored) => ({
           pondName: (stored as { pondName: string }).pondName,
+          view: await readViewLocked(ctx),
+        }),
+      );
+      ctx.invalidateQueries();
+      return value;
+    },
+  }),
+
+  autoAdvanceDay: defineAction({
+    description:
+      "池塘的每日自动推进（由每天早上约 7:10 的定时任务静默调用，小芷平时不用手动调）：现实一天=池塘一天，按上海日期幂等，同一天重复调用不重复推进；漏跑多天时逐日补推进（单次上限 30 天）。若有待决策事件则暂停、不推进也不消费任何通知，欠下的天数等小芷决策后由下一次定时运行补上。每次推进的完整叙事（含墨羽帮忙的通知）写入「你不在的时候」away log。返回本次推进天数、是否暂停与最新全貌。",
+    request: z.object({}),
+    response: z.object({
+      advancedDays: z.number(),
+      paused: z.boolean(),
+      pendingChoice: z.boolean(),
+      pondDay: z.number(),
+      lastAutoAdvanceDate: z.string(),
+      remainingOwedDays: z.number(),
+      entries: z.array(
+        z.object({
+          realDate: z.string(),
+          pondDay: z.number(),
+          kind: z.enum(["advance", "paused"]),
+          text: z.string(),
+        }),
+      ),
+      view: viewSchema,
+    }),
+    async handler(ctx) {
+      const today = shanghaiToday();
+      const value = await serialized(async () => {
+        const db = ctx.db<typeof schema>();
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const row = await loadOrCreateRow(ctx);
+          const lastDate = row.lastAutoAdvanceDate ?? row.createdDate;
+          const pond = restore(row);
+          if (diffDays(lastDate, today) <= 0) {
+            // Already advanced through today (or clock skew): no-op.
+            const state = pond.state() as {
+              day: number;
+              pending_choice: unknown;
+            };
+            return {
+              advancedDays: 0,
+              paused: false,
+              pendingChoice: state.pending_choice != null,
+              pondDay: state.day,
+              lastAutoAdvanceDate: lastDate,
+              remainingOwedDays: 0,
+              entries: [],
+              view: await buildView(ctx, pond, row.pondName, lastDate),
+            };
+          }
+          const pauseRows = await db
+            .select({ id: schema.awayLog.id })
+            .from(schema.awayLog)
+            .where(
+              and(
+                eq(schema.awayLog.realDate, today),
+                eq(schema.awayLog.kind, "paused"),
+              ),
+            )
+            .limit(1);
+          const result = runAutoAdvance(pond, lastDate, today, {
+            pauseRecordedForToday: pauseRows.length > 0,
+          });
+          // Away-log entries, the new snapshot and the new
+          // lastAutoAdvanceDate land in one atomic batch: a crash
+          // cannot advance the pond without its log entry (which is
+          // where a human-help notification would otherwise be lost),
+          // nor log a day the pond did not live. Unique
+          // (real_date, kind) keeps retries from duplicating entries.
+          const now = new Date();
+          const statements: BatchItem<"sqlite">[] = [
+            ...result.entries.map((entry) =>
+              db
+                .insert(schema.awayLog)
+                .values({ ...entry, seenAt: null, createdAt: now })
+                .onConflictDoNothing(),
+            ),
+            db
+              .update(schema.pond)
+              .set({
+                saveText: JSON.stringify(pond.save()),
+                lastAutoAdvanceDate: result.newLastDate,
+                version: row.version + 1,
+                updatedAt: now,
+              })
+              .where(
+                and(
+                  eq(schema.pond.id, POND_ID),
+                  eq(schema.pond.version, row.version),
+                ),
+              ),
+            // Keep only the most recent ~60 entries.
+            db
+              .delete(schema.awayLog)
+              .where(
+                sql`id NOT IN (SELECT id FROM away_log ORDER BY id DESC LIMIT 60)`,
+              ),
+          ];
+          const [first, ...rest] = statements;
+          if (first) await db.batch([first, ...rest]);
+          // Confirm our conditional update landed; if another writer
+          // saved first, reload and re-run against the newest state.
+          const check = await db
+            .select({
+              version: schema.pond.version,
+              lastAutoAdvanceDate: schema.pond.lastAutoAdvanceDate,
+            })
+            .from(schema.pond)
+            .where(eq(schema.pond.id, POND_ID))
+            .limit(1);
+          if (
+            check[0]?.version !== row.version + 1 ||
+            check[0]?.lastAutoAdvanceDate !== result.newLastDate
+          ) {
+            continue;
+          }
+          return {
+            advancedDays: result.advancedDays,
+            paused: result.paused,
+            pendingChoice: result.pendingChoice,
+            pondDay: result.pondDay,
+            lastAutoAdvanceDate: result.newLastDate,
+            remainingOwedDays: result.remainingOwedDays,
+            entries: result.entries,
+            view: await readViewLocked(ctx),
+          };
+        }
+        throw new Error("池塘正忙，稍等一下再试。");
+      });
+      ctx.invalidateQueries();
+      return value;
+    },
+  }),
+
+  markAwayLogSeen: defineAction({
+    description:
+      "小芷读完「你不在的时候」away log 后标记已读：传 upToId（她读到的最后一条 id）只标记到那一条为止，之后新到的记录仍是未读；不传则标记当前全部未读。页面展示不会调用它，墨羽在页面上看过不算小芷读过。返回标记条数与最新全貌。写操作请带 requestId，重试时复用同一个编号。",
+    request: z.object({
+      upToId: z.number().int().positive().optional(),
+      requestId: requestIdField,
+    }),
+    response: z.object({ marked: z.number(), view: viewSchema }),
+    async handler(ctx, args) {
+      const value = await runWrite(
+        ctx,
+        {
+          requestId: args.requestId,
+          action: "markAwayLogSeen",
+          argsText: JSON.stringify({ upToId: args.upToId ?? null }),
+        },
+        async () => {
+          const db = ctx.db<typeof schema>();
+          const conditions = [isNull(schema.awayLog.seenAt)];
+          if (args.upToId != null) {
+            conditions.push(lte(schema.awayLog.id, args.upToId));
+          }
+          const updated = await db
+            .update(schema.awayLog)
+            .set({ seenAt: new Date() })
+            .where(and(...conditions))
+            .returning({ id: schema.awayLog.id });
+          return {
+            value: { marked: updated.length, view: await readViewLocked(ctx) },
+            stored: { marked: updated.length },
+          };
+        },
+        async (stored) => ({
+          marked: (stored as { marked: number }).marked,
           view: await readViewLocked(ctx),
         }),
       );

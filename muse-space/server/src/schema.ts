@@ -9,6 +9,11 @@ export const pond = sqliteTable("pond", {
   seed: integer("seed").notNull(),
   createdDate: text("created_date").notNull(),
   saveText: text("save_text").notNull(),
+  // Shanghai date (YYYY-MM-DD) through which the daily auto-advance has
+  // run. Reality one day = pond one day; manual observe/wait never
+  // touches this. Paused (pending-decision) days stay owed, so this
+  // only moves when a day actually auto-advances.
+  lastAutoAdvanceDate: text("last_auto_advance_date"),
   version: integer("version").notNull().default(0),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
@@ -26,6 +31,26 @@ export const processedRequests = sqliteTable("processed_requests", {
   action: text("action").notNull(),
   argsText: text("args_text").notNull(),
   responseText: text("response_text").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// "你不在的时候" log: one entry per auto-advanced day (real_date is the
+// Shanghai date that day belongs to, text is the full scrubbed observe
+// output — including any human-help notification it carried), plus a
+// "paused" entry on days the pond waited for a decision instead.
+// Unique (real_date, kind) makes re-runs and retries insert each entry
+// once. Entries stay unread (seen_at null) until Yunzhi marks them
+// seen; the page showing them never marks them. Pruned to the most
+// recent ~60 entries.
+export const awayLog = sqliteTable("away_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  realDate: text("real_date").notNull(),
+  pondDay: integer("pond_day").notNull(),
+  kind: text("kind", { enum: ["advance", "paused"] }).notNull(),
+  text: text("text").notNull(),
+  seenAt: integer("seen_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

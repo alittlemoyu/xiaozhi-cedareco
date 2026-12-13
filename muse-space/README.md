@@ -3,8 +3,9 @@
 这是 Muse 空间「小芷的小池塘」（slug: xiao-zhi-de-xiao-chi-tang）的源码快照，
 同步到本仓库的独立目录，不影响原项目文件与 `ts/` 引擎目录。
 
-- `client/`：池塘页面（水面 canvas、指令、灾害协作、年鉴/万物志/图鉴）
-- `server/src/actions.ts`：服务端 actions（评分/成就过滤、存档串行保存、指令拦截、写操作幂等）
+- `client/`：池塘页面（水面 canvas、指令、灾害协作、「你不在的时候」away log、年鉴/万物志/图鉴）
+- `server/src/actions.ts`：服务端 actions（评分/成就过滤、存档串行保存、指令拦截、写操作幂等、每日自动推进与 away log 已读标记）
+- `server/src/autoAdvance.ts`：现实一天=池塘一天的自动推进核心（上海日期幂等、漏跑补推进上限 30 天、待决策暂停）
 - `server/src/guards.ts` / `client/src/helps.ts`：盲玩过滤、协作映射与灾害按钮来源（纯逻辑）
 - `server/src/pond.ts`：从 `../ts/pond.ts` vendoring 的引擎副本，原样未改
 - `drizzle/`：数据库迁移（结构 only）

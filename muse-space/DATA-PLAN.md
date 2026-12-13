@@ -14,7 +14,7 @@
 **Processing**: pond.ts 原样 vendoring 到 server/src/pond.ts（不改写）；仅服务端 import，不进客户端 bundle。所有 action 返回与 UI 过滤 score/comment/achievements，scrub 文本中的评分行与尾部 JSON；export/import_save/new 指令在服务端拦截（防存档外泄与正式池被重置）。灾害→协作按钮映射按 disasters/flags 实际字段：invasion 含巴西龟→expel_turtle、福寿螺→catch_snail、鼠→hunt_rat、水葫芦或 water_hyacinth_cover>0→pull_hyacinth，biological 含绿潮→skim_algae，flags.ice_on→crack_ice。
 
 ## Long-term data behavior
-- **Refresh policy**: 无定时刷新；时间只由云芷指令推进，人类协作不推进。
+- **Refresh policy**: 现实一天=池塘一天（2026-12-13 墨羽与云芷定）：每天早上约 7:10 定时任务静默调 `autoAdvanceDay` 按上海日期幂等推进一天（`pond.last_auto_advance_date`，正式池初始化为 2026-12-13，次日起自动推进；漏跑逐日补、单次上限 30 天）。有 `pending_choice` 时暂停、不运行任何指令，欠下的天数决策后由下一次定时运行补上（choose 时不自动补）。每次自动推进的完整 scrub 后 observe 文字存入 `away_log`（保留最近约 60 条，`(real_date, kind)` 唯一），`getPondView` 返回未读条目，`markAwayLogSeen` 由云芷读完后标记，页面展示不标记。人类协作通知出现在下一次指令文字中且只出现一次（隔离实例实测：observe/gaze/status/wait 均可承载，state/codex/folio/annals 等只读不消费），自动推进把全文存入 away log 故不丢失；暂停时不运行指令，通知留待云芷。云芷手动 observe/wait/gaze 与墨羽 humanHelp 不变，手动推进不影响自动推进日期记录。
 - **Growth**: 单行正式池塘存档（save 快照 JSON 文本原样存、pondName、种子、创建上海日期、updated_at）；年鉴/万物志随引擎存档生长。
 - **Ordering**: 年鉴按引擎 timeline 顺序展示（最新在下或可滚动）；种群按营养级分组。
 - **Time semantics**: 池塘天数是游戏内时间；创建日期用 Asia/Shanghai 的 YYYY-MM-DD 记录并在每次恢复实例时传回 createPond 第二参数。
