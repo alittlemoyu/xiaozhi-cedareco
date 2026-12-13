@@ -29,6 +29,13 @@
       "when": 1797151997696,
       "tag": "0004_auto_advance_away_log",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797152805117,
+      "tag": "0005_write_nonce_columns",
+      "breakpoints": true
     }
   ]
 }

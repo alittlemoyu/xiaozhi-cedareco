@@ -14,27 +14,35 @@ z,
 type ActionsModule,
 type Ctx,
 } from "@hatch/space-sdk";
-import { and, asc, eq, isNull, lt, lte, sql } from "drizzle-orm";
-import type { BatchItem } from "drizzle-orm/batch";
+import { asc, eq, isNull } from "drizzle-orm";
 import { createPond, type Pond } from "./pond";
-import { diffDays, runAutoAdvance } from "./autoAdvance";
+import { commitWrite, POND_ID, type PondRow } from "./writeCore";
+import {
+  autoAdvancePlan,
+  commandPlan,
+  finalizeMarkSeen,
+  humanHelpPlan,
+  markSeenPlan,
+  restore,
+  setPondNamePlan,
+  type AutoAdvanceData,
+} from "./pondWrites";
 import {
 blockedSegment,
-mapHumanPayload,
 scrubDeep,
-scrubText,
 type HumanAction,
 } from "./guards";
 import * as schema from "./schema";
 
-const POND_ID = 1;
-
 // ---------------------------------------------------------------------------
-// Serialization: every mutation runs through one in-process queue, and the
-// row carries a version for optimistic concurrency across processes. A
-// command is only ever applied to the freshest saved state, then saved
-// immediately — double-clicks and concurrent calls cannot overwrite each
-// other or apply twice to a stale snapshot.
+// Serialization: every mutation runs through one in-process queue. That
+// only serializes this instance, so cross-instance safety lives in
+// ./writeCore: each write plans against a fresh row, commits as one
+// fully guarded batch (idempotency record + side statements + version-
+// conditional pond update), proves success by nonce read-back, and on
+// version conflict reloads and re-plans — a conflicted batch leaves no
+// side effects, and a duplicate requestId replays instead of applying
+// twice, even across instances.
 // ---------------------------------------------------------------------------
 let queue: Promise<unknown> = Promise.resolve();
 function serialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -54,8 +62,6 @@ function shanghaiToday(): string {
     day: "2-digit",
   }).format(new Date());
 }
-
-type PondRow = typeof schema.pond.$inferSelect;
 
 async function loadOrCreateRow(ctx: Ctx): Promise<PondRow> {
   const db = ctx.db<typeof schema>();
@@ -84,6 +90,7 @@ async function loadOrCreateRow(ctx: Ctx): Promise<PondRow> {
       // itself is Yunzhi's to observe by hand.
       lastAutoAdvanceDate: createdDate,
       version: 0,
+      writeNonce: crypto.randomUUID(),
       updatedAt: new Date(),
     })
     .onConflictDoNothing();
@@ -95,108 +102,6 @@ async function loadOrCreateRow(ctx: Ctx): Promise<PondRow> {
   const row = rows[0];
   if (!row) throw new Error("池塘没能建起来，再试一次。");
   return row;
-}
-
-function restore(row: PondRow): Pond {
-  return createPond(JSON.parse(row.saveText), row.createdDate);
-}
-
-/**
- * Run `fn` against a freshly restored pond and persist the new snapshot.
- * Caller must hold the serialized queue. The write is conditional on the
- * version we read; if another writer saved first, reload and re-run `fn`
- * against the newest state instead of clobbering it.
- */
-async function mutateLocked<T>(
-  ctx: Ctx,
-  fn: (pond: Pond, row: PondRow) => T,
-): Promise<{ result: T; row: PondRow; pond: Pond }> {
-  const db = ctx.db<typeof schema>();
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const row = await loadOrCreateRow(ctx);
-    const pond = restore(row);
-    const result = fn(pond, row);
-    const updated = await db
-      .update(schema.pond)
-      .set({
-        saveText: JSON.stringify(pond.save()),
-        version: row.version + 1,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(eq(schema.pond.id, POND_ID), eq(schema.pond.version, row.version)),
-      )
-      .returning({ version: schema.pond.version });
-    if (updated[0]) {
-      return { result, row: { ...row, version: row.version + 1 }, pond };
-    }
-    // Lost a race: loop reloads the newest snapshot and re-applies.
-  }
-  throw new Error("池塘正忙，稍等一下再试。");
-}
-
-// ---------------------------------------------------------------------------
-// Request-level idempotency for write actions. The caller generates a
-// requestId per intended write and reuses it when retrying that same
-// write; the first application records its response, and a retry with the
-// same id replays that response (with a freshly built view) instead of
-// applying the write again. The check, the write and the record all run
-// inside the serialized queue, so concurrent duplicates cannot both slip
-// through. Reusing an id for a different action/arguments is an error.
-// ---------------------------------------------------------------------------
-const IDEMPOTENCY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-
-type IdempotencySpec = {
-  requestId: string | undefined;
-  action: string;
-  argsText: string;
-};
-
-async function runWrite<T>(
-  ctx: Ctx,
-  spec: IdempotencySpec,
-  apply: () => Promise<{ value: T; stored: unknown }>,
-  replay: (stored: unknown) => Promise<T>,
-): Promise<T> {
-  return serialized(async () => {
-    const db = ctx.db<typeof schema>();
-    if (spec.requestId) {
-      const prior = await db
-        .select()
-        .from(schema.processedRequests)
-        .where(eq(schema.processedRequests.requestId, spec.requestId))
-        .limit(1);
-      const row = prior[0];
-      if (row) {
-        if (row.action !== spec.action || row.argsText !== spec.argsText) {
-          throw new Error("这个请求编号已经用在别的操作上啦，换一个再试。");
-        }
-        return replay(JSON.parse(row.responseText) as unknown);
-      }
-    }
-    const { value, stored } = await apply();
-    if (spec.requestId) {
-      await db
-        .insert(schema.processedRequests)
-        .values({
-          requestId: spec.requestId,
-          action: spec.action,
-          argsText: spec.argsText,
-          responseText: JSON.stringify(stored),
-          createdAt: new Date(),
-        })
-        .onConflictDoNothing();
-      await db
-        .delete(schema.processedRequests)
-        .where(
-          lt(
-            schema.processedRequests.createdAt,
-            new Date(Date.now() - IDEMPOTENCY_TTL_MS),
-          ),
-        );
-    }
-    return value;
-  });
 }
 
 const looseRecord = z.record(z.string(), z.any());
@@ -302,31 +207,34 @@ export const Actions = {
           view,
         };
       }
-      const value = await runWrite(
-        ctx,
-        {
+      const value = await serialized(async () => {
+        const db = ctx.db<typeof schema>();
+        const result = await commitWrite(db, {
           requestId: args.requestId,
           action: "pondCommand",
           argsText: JSON.stringify({ command: args.command }),
-        },
-        async () => {
-          const { result, row, pond } = await mutateLocked(ctx, (p) =>
-            p.command(args.command),
-          );
-          const text = scrubText(result);
+          loadRow: () => loadOrCreateRow(ctx),
+          plan: commandPlan(args.command),
+        });
+        if (result.outcome === "replay") {
           return {
-            value: {
-              text,
-              view: await buildView(ctx, pond, row.pondName, row.lastAutoAdvanceDate),
-            },
-            stored: { text },
+            text: (result.stored as { text: string }).text,
+            view: await readViewLocked(ctx),
           };
-        },
-        async (stored) => ({
-          text: (stored as { text: string }).text,
-          view: await readViewLocked(ctx),
-        }),
-      );
+        }
+        if (result.outcome !== "applied") {
+          throw new Error("池塘正忙，稍等一下再试。");
+        }
+        return {
+          text: result.plan.data.text,
+          view: await buildView(
+            ctx,
+            result.plan.data.pond,
+            result.row.pondName,
+            result.row.lastAutoAdvanceDate,
+          ),
+        };
+      });
       ctx.invalidateQueries();
       return value;
     },
@@ -344,38 +252,41 @@ export const Actions = {
     }),
     response: z.object({ result: looseRecord, view: viewSchema }),
     async handler(ctx, args) {
-      const value = await runWrite(
-        ctx,
-        {
+      const value = await serialized(async () => {
+        const db = ctx.db<typeof schema>();
+        const result = await commitWrite(db, {
           requestId: args.requestId,
           action: "humanHelp",
           argsText: JSON.stringify({
             action: args.action,
             amount: args.payload?.amount ?? null,
           }),
-        },
-        async () => {
-          const payload = mapHumanPayload(
+          loadRow: () => loadOrCreateRow(ctx),
+          plan: humanHelpPlan(
             args.action as HumanAction,
             args.payload?.amount,
-          );
-          const { result, row, pond } = await mutateLocked(ctx, (p) =>
-            p.humanAction(args.action, payload),
-          );
-          const clean = scrubDeep(result) as Record<string, unknown>;
+          ),
+        });
+        if (result.outcome === "replay") {
           return {
-            value: {
-              result: clean,
-              view: await buildView(ctx, pond, row.pondName, row.lastAutoAdvanceDate),
-            },
-            stored: { result: clean },
+            result: (result.stored as { result: Record<string, unknown> })
+              .result,
+            view: await readViewLocked(ctx),
           };
-        },
-        async (stored) => ({
-          result: (stored as { result: Record<string, unknown> }).result,
-          view: await readViewLocked(ctx),
-        }),
-      );
+        }
+        if (result.outcome !== "applied") {
+          throw new Error("池塘正忙，稍等一下再试。");
+        }
+        return {
+          result: result.plan.data.result,
+          view: await buildView(
+            ctx,
+            result.plan.data.pond,
+            result.row.pondName,
+            result.row.lastAutoAdvanceDate,
+          ),
+        };
+      });
       ctx.invalidateQueries();
       return value;
     },
@@ -390,33 +301,34 @@ export const Actions = {
     }),
     response: z.object({ pondName: z.string(), view: viewSchema }),
     async handler(ctx, args) {
-      const value = await runWrite(
-        ctx,
-        {
+      const value = await serialized(async () => {
+        const db = ctx.db<typeof schema>();
+        const result = await commitWrite(db, {
           requestId: args.requestId,
           action: "setPondName",
           argsText: JSON.stringify({ name: args.name }),
-        },
-        async () => {
-          const db = ctx.db<typeof schema>();
-          const row = await loadOrCreateRow(ctx);
-          await db
-            .update(schema.pond)
-            .set({ pondName: args.name, updatedAt: new Date() })
-            .where(eq(schema.pond.id, POND_ID));
+          loadRow: () => loadOrCreateRow(ctx),
+          plan: setPondNamePlan(args.name),
+        });
+        if (result.outcome === "replay") {
           return {
-            value: {
-              pondName: args.name,
-              view: await buildView(ctx, restore(row), args.name, row.lastAutoAdvanceDate),
-            },
-            stored: { pondName: args.name },
+            pondName: (result.stored as { pondName: string }).pondName,
+            view: await readViewLocked(ctx),
           };
-        },
-        async (stored) => ({
-          pondName: (stored as { pondName: string }).pondName,
-          view: await readViewLocked(ctx),
-        }),
-      );
+        }
+        if (result.outcome !== "applied") {
+          throw new Error("池塘正忙，稍等一下再试。");
+        }
+        return {
+          pondName: args.name,
+          view: await buildView(
+            ctx,
+            result.plan.data.pond,
+            args.name,
+            result.row.lastAutoAdvanceDate,
+          ),
+        };
+      });
       ctx.invalidateQueries();
       return value;
     },
@@ -447,105 +359,34 @@ export const Actions = {
       const today = shanghaiToday();
       const value = await serialized(async () => {
         const db = ctx.db<typeof schema>();
-        for (let attempt = 0; attempt < 8; attempt++) {
-          const row = await loadOrCreateRow(ctx);
-          const lastDate = row.lastAutoAdvanceDate ?? row.createdDate;
-          const pond = restore(row);
-          if (diffDays(lastDate, today) <= 0) {
-            // Already advanced through today (or clock skew): no-op.
-            const state = pond.state() as {
-              day: number;
-              pending_choice: unknown;
-            };
-            return {
-              advancedDays: 0,
-              paused: false,
-              pendingChoice: state.pending_choice != null,
-              pondDay: state.day,
-              lastAutoAdvanceDate: lastDate,
-              remainingOwedDays: 0,
-              entries: [],
-              view: await buildView(ctx, pond, row.pondName, lastDate),
-            };
-          }
-          const pauseRows = await db
-            .select({ id: schema.awayLog.id })
-            .from(schema.awayLog)
-            .where(
-              and(
-                eq(schema.awayLog.realDate, today),
-                eq(schema.awayLog.kind, "paused"),
-              ),
-            )
-            .limit(1);
-          const result = runAutoAdvance(pond, lastDate, today, {
-            pauseRecordedForToday: pauseRows.length > 0,
-          });
-          // Away-log entries, the new snapshot and the new
-          // lastAutoAdvanceDate land in one atomic batch: a crash
-          // cannot advance the pond without its log entry (which is
-          // where a human-help notification would otherwise be lost),
-          // nor log a day the pond did not live. Unique
-          // (real_date, kind) keeps retries from duplicating entries.
-          const now = new Date();
-          const statements: BatchItem<"sqlite">[] = [
-            ...result.entries.map((entry) =>
-              db
-                .insert(schema.awayLog)
-                .values({ ...entry, seenAt: null, createdAt: now })
-                .onConflictDoNothing(),
-            ),
-            db
-              .update(schema.pond)
-              .set({
-                saveText: JSON.stringify(pond.save()),
-                lastAutoAdvanceDate: result.newLastDate,
-                version: row.version + 1,
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(schema.pond.id, POND_ID),
-                  eq(schema.pond.version, row.version),
-                ),
-              ),
-            // Keep only the most recent ~60 entries.
-            db
-              .delete(schema.awayLog)
-              .where(
-                sql`id NOT IN (SELECT id FROM away_log ORDER BY id DESC LIMIT 60)`,
-              ),
-          ];
-          const [first, ...rest] = statements;
-          if (first) await db.batch([first, ...rest]);
-          // Confirm our conditional update landed; if another writer
-          // saved first, reload and re-run against the newest state.
-          const check = await db
-            .select({
-              version: schema.pond.version,
-              lastAutoAdvanceDate: schema.pond.lastAutoAdvanceDate,
-            })
-            .from(schema.pond)
-            .where(eq(schema.pond.id, POND_ID))
-            .limit(1);
-          if (
-            check[0]?.version !== row.version + 1 ||
-            check[0]?.lastAutoAdvanceDate !== result.newLastDate
-          ) {
-            continue;
-          }
-          return {
-            advancedDays: result.advancedDays,
-            paused: result.paused,
-            pendingChoice: result.pendingChoice,
-            pondDay: result.pondDay,
-            lastAutoAdvanceDate: result.newLastDate,
-            remainingOwedDays: result.remainingOwedDays,
-            entries: result.entries,
-            view: await readViewLocked(ctx),
-          };
+        const result = await commitWrite<AutoAdvanceData>(db, {
+          action: "autoAdvanceDay",
+          argsText: JSON.stringify({ today }),
+          loadRow: () => loadOrCreateRow(ctx),
+          plan: autoAdvancePlan(db, today),
+        });
+        if (result.outcome === "replay") {
+          throw new Error("池塘正忙，稍等一下再试。");
         }
-        throw new Error("池塘正忙，稍等一下再试。");
+        const data =
+          result.outcome === "applied" ? result.plan.data : result.data;
+        const pondName =
+          result.outcome === "applied" ? result.row.pondName : data.pondName;
+        return {
+          advancedDays: data.advancedDays,
+          paused: data.paused,
+          pendingChoice: data.pendingChoice,
+          pondDay: data.pondDay,
+          lastAutoAdvanceDate: data.lastAutoAdvanceDate,
+          remainingOwedDays: data.remainingOwedDays,
+          entries: data.entries,
+          view: await buildView(
+            ctx,
+            data.pond,
+            pondName,
+            data.lastAutoAdvanceDate,
+          ),
+        };
       });
       ctx.invalidateQueries();
       return value;
@@ -561,34 +402,27 @@ export const Actions = {
     }),
     response: z.object({ marked: z.number(), view: viewSchema }),
     async handler(ctx, args) {
-      const value = await runWrite(
-        ctx,
-        {
+      const value = await serialized(async () => {
+        const db = ctx.db<typeof schema>();
+        const result = await commitWrite(db, {
           requestId: args.requestId,
           action: "markAwayLogSeen",
           argsText: JSON.stringify({ upToId: args.upToId ?? null }),
-        },
-        async () => {
-          const db = ctx.db<typeof schema>();
-          const conditions = [isNull(schema.awayLog.seenAt)];
-          if (args.upToId != null) {
-            conditions.push(lte(schema.awayLog.id, args.upToId));
-          }
-          const updated = await db
-            .update(schema.awayLog)
-            .set({ seenAt: new Date() })
-            .where(and(...conditions))
-            .returning({ id: schema.awayLog.id });
+          loadRow: () => loadOrCreateRow(ctx),
+          plan: markSeenPlan(db, args.upToId),
+        });
+        if (result.outcome === "replay") {
           return {
-            value: { marked: updated.length, view: await readViewLocked(ctx) },
-            stored: { marked: updated.length },
+            marked: (result.stored as { marked: number }).marked,
+            view: await readViewLocked(ctx),
           };
-        },
-        async (stored) => ({
-          marked: (stored as { marked: number }).marked,
-          view: await readViewLocked(ctx),
-        }),
-      );
+        }
+        if (result.outcome !== "applied") {
+          throw new Error("池塘正忙，稍等一下再试。");
+        }
+        const marked = await finalizeMarkSeen(db, result, args.requestId);
+        return { marked, view: await readViewLocked(ctx) };
+      });
       ctx.invalidateQueries();
       return value;
     },

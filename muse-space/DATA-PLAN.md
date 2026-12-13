@@ -28,3 +28,8 @@
 
 ## 2026-12-13 接线修复（云兰评审）
 - 指令拦截、人类协作 payload 映射、灾害按钮数据来源、成就文字过滤、写操作请求级幂等五条，按引擎实际行为核对修复；纯逻辑抽到 server/src/guards.ts 与 client/src/helps.ts 以便隔离验证。正式存档不重建、不推进；验证只用隔离引擎实例与审计沙盒副本。
+
+## 2026-12-13 跨实例并发修复（云兰复现）
+- 问题：自动推进 batch 中版本条件更新影响 0 行不触发回滚，away log 插入/prune 仍提交，可能留下按旧存档计算的错误日志；审计发现同类问题还包括：幂等记录在写后插入（跨实例重复 requestId 可双重执行）、setPondName 无条件更新不 bump version、markAwayLogSeen 重复请求可误标新到记录且条数归属不准、成功判定靠 version==旧+1（并发者 bump 到同一版本会误判成功）。
+- 修复：全部写路径（pondCommand/humanHelp/setPondName/autoAdvanceDay/markAwayLogSeen）统一走 server/src/writeCore.ts 的 commitWrite + server/src/pondWrites.ts 的 plan。plan 只在内存引擎上计算；单 batch 内依次为版本守卫的幂等记录 insert-select、带 versionGuard/processedGuard 的副作用语句（away 插入、prune、标记已读）、版本+幂等 nonce 双条件 pond 更新（stamp version+1 与新 write_nonce，迁移 0005 加 pond.write_nonce 与 away_log.seen_nonce）。版本冲突或重复 requestId 时整批每条语句都 no-op：不留 away log、不动日期记录、不改存档、不写幂等记录；随后回读最新存档重新 plan 重试，上限 8 次，持续冲突明确报忙不假装成功。成功以 nonce 回读证明（幂等记录 nonce + pond.write_nonce），不靠 batch 无报错或版本号推断；重复 requestId 回放首次结果（旧版裸 payload 记录仍可回放），同 id 不同参数报错。markAwayLogSeen 只标记 plan 时已未读的上限 id，条数以 seen_nonce 实数计并修正存储值。改名参与版本守卫并 bump version。
+- 验证：隔离文件数据库双连接 + beforeBatch 钩子确定性交错时序，52 项断言全过（冲突批次零副作用、重试后与串行执行存档/away log/版本一致、双实例同日自动推进只推进一次、重复 requestId 只执行一次、持续冲突 8 次后明确失败、prune 守卫、旧幂等记录回放）。正式池塘未动、未推进。
