@@ -14,3 +14,19 @@ export const pond = sqliteTable("pond", {
     .notNull()
     .$defaultFn(() => new Date()),
 });
+
+// Request-level idempotency for write actions: a caller-generated
+// request_id is recorded with the action, its arguments and the response
+// payload once the write has been applied. A retry carrying the same id
+// (double-click, network retry, agent re-send) replays the stored response
+// instead of applying the write to the pond a second time. Rows are pruned
+// after 30 days.
+export const processedRequests = sqliteTable("processed_requests", {
+  requestId: text("request_id").primaryKey(),
+  action: text("action").notNull(),
+  argsText: text("args_text").notNull(),
+  responseText: text("response_text").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

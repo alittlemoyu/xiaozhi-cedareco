@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "./api";
+import { availableHelps } from "./helps";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 
@@ -40,7 +41,13 @@ type PondState = {
     water_hyacinth_cover: number | null;
     biological: { name: string; remaining?: number; elapsed?: number; duration?: number }[];
   };
-  flags: { ice_on: boolean; [k: string]: unknown };
+  flags: {
+    ice_on: boolean;
+    apple_snail?: unknown;
+    ice_attempt_day?: number;
+    ice_human_attempted?: boolean;
+    [k: string]: unknown;
+  };
   pending_choice: {
     description: string;
     options: { index: number; label: string }[];
@@ -342,31 +349,6 @@ function PondCanvas({ state }: { state: PondState }) {
   );
 }
 
-// ---- human collaboration mapping -------------------------------------------
-type HelpDef = { action: string; label: string; hint: string; needsAmount: boolean };
-function availableHelps(s: PondState): HelpDef[] {
-  const helps: HelpDef[] = [];
-  const inv = s.disasters.invasion ?? "";
-  if (inv.includes("巴西龟"))
-    helps.push({ action: "expel_turtle", label: "帮忙驱赶巴西龟", hint: inv, needsAmount: true });
-  if (inv.includes("福寿螺"))
-    helps.push({ action: "catch_snail", label: "帮忙捞福寿螺", hint: inv, needsAmount: true });
-  if (inv.includes("鼠"))
-    helps.push({ action: "hunt_rat", label: "帮忙赶鼠", hint: inv, needsAmount: true });
-  if (inv.includes("水葫芦") || (s.disasters.water_hyacinth_cover ?? 0) > 0)
-    helps.push({
-      action: "pull_hyacinth",
-      label: "帮忙捞水葫芦",
-      hint: inv || `水葫芦已覆住 ${Math.round((s.disasters.water_hyacinth_cover ?? 0) * 100)}% 水面`,
-      needsAmount: true,
-    });
-  if (s.disasters.biological.some((b) => b.name.includes("绿潮")))
-    helps.push({ action: "skim_algae", label: "帮忙捞浮藻", hint: "绿潮", needsAmount: true });
-  if (s.flags.ice_on)
-    helps.push({ action: "crack_ice", label: "帮忙凿冰", hint: "冰封", needsAmount: false });
-  return helps;
-}
-
 function trendArrow(trend: string): string {
   if (trend.includes("↑") || trend === "up") return "↑";
   if (trend.includes("↓") || trend === "down") return "↓";
@@ -390,13 +372,36 @@ export function App() {
 
   const applyView = (view: PondView) => queryClient.setQueryData(["pond"], view);
 
+  // Request-level idempotency: each intended write gets a requestId that
+  // is kept until the write succeeds, so a double-click or a retry after
+  // a network failure reuses the same id and the server applies it once.
+  // A fresh intent (after success, or different arguments) gets a new id.
+  const pendingRequestIds = useRef(new Map<string, string>());
+  const requestIdFor = (key: string): string => {
+    const existing = pendingRequestIds.current.get(key);
+    if (existing) return existing;
+    const id =
+      typeof crypto !== "undefined" && "randomUUID" in crypto
+        ? crypto.randomUUID()
+        : `req-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    pendingRequestIds.current.set(key, id);
+    return id;
+  };
+  const clearRequestId = (key: string) => {
+    pendingRequestIds.current.delete(key);
+  };
+
   const commandMutation = useMutation({
     mutationFn: async (cmd: string) =>
-      (await api.pondCommand({ command: cmd })) as unknown as {
+      (await api.pondCommand({
+        command: cmd,
+        requestId: requestIdFor(`command:${cmd}`),
+      })) as unknown as {
         text: string;
         view: PondView;
       },
-    onSuccess: (res) => {
+    onSuccess: (res, cmd) => {
+      clearRequestId(`command:${cmd}`);
       applyView(res.view);
       setLastText(res.text);
       setError("");
@@ -409,8 +414,10 @@ export function App() {
       (await api.humanHelp({
         action: args.action as never,
         payload: args.amount ? { amount: args.amount } : undefined,
+        requestId: requestIdFor(`help:${args.action}:${args.amount ?? ""}`),
       })) as unknown as { result: Record<string, unknown>; view: PondView },
-    onSuccess: (res) => {
+    onSuccess: (res, args) => {
+      clearRequestId(`help:${args.action}:${args.amount ?? ""}`);
       applyView(res.view);
       setHelpText(
         typeof res.result.message === "string"
@@ -424,8 +431,12 @@ export function App() {
 
   const renameMutation = useMutation({
     mutationFn: async (name: string) =>
-      (await api.setPondName({ name })) as unknown as { pondName: string; view: PondView },
-    onSuccess: (res) => {
+      (await api.setPondName({
+        name,
+        requestId: requestIdFor(`rename:${name}`),
+      })) as unknown as { pondName: string; view: PondView },
+    onSuccess: (res, name) => {
+      clearRequestId(`rename:${name}`);
       applyView(res.view);
       setRenaming(false);
       setError("");
@@ -657,12 +668,13 @@ export function App() {
                         {...FIELDS.humanHelp.payload.amount}
                         type="number"
                         inputMode="numeric"
-                        value={amounts[help.action] ?? "1"}
+                        value={amounts[help.action] ?? String(help.defaultAmount)}
                         onChange={(e) =>
                           setAmounts((prev) => ({ ...prev, [help.action]: e.target.value }))
                         }
                         className="w-20 rounded-full border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-sm text-[var(--text)]"
                       />
+                      <span className="text-sm text-[var(--dim)]">{help.unit}</span>
                     </>
                   )}
                   <button
@@ -672,7 +684,14 @@ export function App() {
                       helpMutation.mutate({
                         action: help.action,
                         amount: help.needsAmount
-                          ? Math.max(1, Math.min(999, Number(amounts[help.action] ?? "1") || 1))
+                          ? Math.max(
+                              1,
+                              Math.min(
+                                999,
+                                Number(amounts[help.action] ?? help.defaultAmount) ||
+                                  help.defaultAmount,
+                              ),
+                            )
                           : undefined,
                       })
                     }
