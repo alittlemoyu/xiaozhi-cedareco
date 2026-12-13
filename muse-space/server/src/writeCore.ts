@@ -9,7 +9,8 @@
 // other statements would still commit. That is how a version-conflicted
 // auto-advance could leave away-log entries computed from a stale
 // save while reporting a retry. So every statement in the batch is
-// guarded, and success is proven by read-back, never assumed:
+// guarded, and success is proven by the conditional statements' own
+// RETURNING rows, never assumed and never read back after the fact:
 //
 //   1. Plan against a freshly read row (engine work happens in
 //      memory only; a discarded plan has no side effects).
@@ -31,12 +32,19 @@
 //      taken and every statement no-ops: a conflicted batch leaves
 //      no away log, no date movement, no save change, no idempotency
 //      record.
-//   3. Read back to decide: our nonce in processed_requests and/or
-//      pond.write_nonce proves this batch applied. A processed record
-//      with a different nonce is a duplicate that already applied —
-//      replay its stored response. Anything else is a version
-//      conflict: reload the newest row, re-plan, retry, up to a
-//      bounded number of attempts, then fail explicitly.
+//   3. Decide from the batch's own RETURNING results: the pond
+//      update returning our nonce at version+1 (or, for writes that
+//      do not touch the pond row, the idempotency insert returning
+//      our requestId) proves this batch applied, whatever another
+//      instance writes afterwards. Confirming by reading back the
+//      latest pond.write_nonce instead would misjudge a committed
+//      write whose nonce a concurrent writer already overwrote —
+//      false failure with a requestId, duplicate execution without
+//      one. Only when RETURNING shows nothing landed do we consult
+//      processed_requests: a record there is a duplicate that
+//      already applied (replay it); no record is a version conflict
+//      (reload the newest row, re-plan, retry, up to a bounded
+//      number of attempts, then fail explicitly).
 //
 // Stored idempotency payloads are wrapped as {__nonce, payload};
 // rows written before this core existed hold the bare payload and
@@ -90,7 +98,11 @@ export interface WritePlan<T> {
    * Extra statements, run after the idempotency insert and before
    * the pond update. Each must include g.versionGuard (pond-touching
    * writes) and/or g.processedGuard so a conflicted or duplicate
-   * batch leaves no side effects.
+   * batch leaves no side effects. A statement that needs its own
+   * affected rows (mark-seen counting what it marked) adds
+   * .returning(...); the rows come back in the applied result's
+   * statementResults, aligned with this list — never re-derived by
+   * reading a marker column back after the batch.
    */
   buildStatements?: (g: GuardCtx) => BatchItem<"sqlite">[];
 }
@@ -107,8 +119,18 @@ export type CommitResult<T> =
       plan: WritePlan<T>;
       nonce: string;
       storedText: string;
-      /** Pond row read back after the batch committed. */
+      /**
+       * Pond row as this write left it: the conditional update's
+       * RETURNING row for pond-touching writes (a later concurrent
+       * write does not change it), or the current row read after the
+       * batch for writes that do not touch the pond row.
+       */
       row: PondRow;
+      /**
+       * Per-statement batch results for the plan's buildStatements,
+       * in order. RETURNING statements yield their affected rows.
+       */
+      statementResults: unknown[];
     }
   | { outcome: "replay"; stored: unknown }
   | { outcome: "aborted"; data: T };
@@ -168,6 +190,16 @@ async function readPondRow(db: PondDb): Promise<PondRow> {
   return row;
 }
 
+/**
+ * Rows a RETURNING statement in the batch produced. Anything but an
+ * array means the runtime did not surface RETURNING results; treat
+ * it as "nothing proven landed" and let the caller's conflict /
+ * duplicate / loud-failure paths decide, never as success.
+ */
+function returningRows(result: unknown): unknown[] {
+  return Array.isArray(result) ? result : [];
+}
+
 function checkProcessedMatch(
   row: typeof schema.processedRequests.$inferSelect,
   action: string,
@@ -216,7 +248,10 @@ export async function commitWrite<T>(
     };
 
     const statements: BatchItem<"sqlite">[] = [];
+    let processedIndex = -1;
+    let pondIndex = -1;
     if (opts.requestId) {
+      processedIndex = statements.length;
       // Guarded by the planned version for pond-touching writes, so a
       // conflicted batch records nothing and the retry can still
       // apply; ON CONFLICT DO NOTHING lets an already-recorded
@@ -243,13 +278,17 @@ export async function commitWrite<T>(
                   : eq(schema.pond.id, POND_ID),
               ),
           )
-          .onConflictDoNothing(),
+          .onConflictDoNothing()
+          .returning({ requestId: schema.processedRequests.requestId }),
       );
     }
+    const callerStart = statements.length;
     if (plan.buildStatements) {
       statements.push(...plan.buildStatements(guard));
     }
+    const callerCount = statements.length - callerStart;
     if (plan.pondSet) {
+      pondIndex = statements.length;
       statements.push(
         db
           .update(schema.pond)
@@ -265,7 +304,8 @@ export async function commitWrite<T>(
               eq(schema.pond.version, row.version),
               guard.processedGuard,
             ),
-          ),
+          )
+          .returning(),
       );
     }
 
@@ -273,41 +313,104 @@ export async function commitWrite<T>(
 
     const [first, ...rest] = statements;
     if (!first) throw new Error("池塘正忙，稍等一下再试。");
-    await db.batch([first, ...rest]);
+    const results = (await db.batch([first, ...rest])) as unknown[];
+    const statementResults = results.slice(callerStart, callerStart + callerCount);
 
-    // Decide from read-back, never from the batch merely succeeding:
-    // a 0-row conditional update inside a batch is not an error.
-    if (opts.requestId) {
-      const proc = await readProcessed(db, opts.requestId);
-      if (proc && proc.responseText === storedText) {
-        const fresh = await readPondRow(db);
-        if (plan.pondSet && fresh.writeNonce !== nonce) {
-          // Our record landed but our pond update did not: the batch
-          // was not atomic on this runtime. Fail loudly rather than
-          // report a write that never happened.
+    // Decide from the conditional statements' own RETURNING rows,
+    // never from the batch merely succeeding (a 0-row conditional
+    // update inside a batch is not an error) and never from reading
+    // the latest marker back: a concurrent instance may already
+    // have overwritten pond.write_nonce by the time we look, which
+    // says nothing about whether our batch landed.
+    if (plan.pondSet) {
+      const updated = returningRows(results[pondIndex])[0] as
+        | PondRow
+        | undefined;
+      if (updated) {
+        if (updated.writeNonce !== nonce || updated.version !== row.version + 1) {
+          // RETURNING handed back a row this batch did not write:
+          // the runtime is not honoring the conditional update.
+          // Fail loudly rather than guess.
           throw new Error("池塘写入状态不一致，请稍后再试。");
         }
+        if (opts.requestId) await pruneProcessed(db);
+        return {
+          outcome: "applied",
+          plan,
+          nonce,
+          storedText,
+          row: updated,
+          statementResults,
+        };
+      }
+      // Nothing landed: version conflict, or a duplicate requestId
+      // won and the processed guard held our update back.
+      if (opts.requestId) {
+        const proc = await readProcessed(db, opts.requestId);
+        if (proc && proc.responseText === storedText) {
+          // Our idempotency record landed but our pond update did
+          // not: the batch was not atomic on this runtime. Fail
+          // loudly rather than report a write that never happened.
+          throw new Error("池塘写入状态不一致，请稍后再试。");
+        }
+        if (proc) {
+          checkProcessedMatch(proc, opts.action, opts.argsText);
+          return {
+            outcome: "replay",
+            stored: parseStoredResponse(proc.responseText),
+          };
+        }
+      }
+      // No record: the version guard rejected the whole batch.
+    } else if (opts.requestId) {
+      // No pond row to return: the idempotency insert is decisive.
+      const inserted = returningRows(results[processedIndex]);
+      if (inserted.length === 1) {
         await pruneProcessed(db);
-        return { outcome: "applied", plan, nonce, storedText, row: fresh };
+        return {
+          outcome: "applied",
+          plan,
+          nonce,
+          storedText,
+          row: await readPondRow(db),
+          statementResults,
+        };
+      }
+      const proc = await readProcessed(db, opts.requestId);
+      if (proc && proc.responseText === storedText) {
+        // Our record is stored (its nonce is ours alone), so the
+        // batch landed even though RETURNING came back empty.
+        await pruneProcessed(db);
+        return {
+          outcome: "applied",
+          plan,
+          nonce,
+          storedText,
+          row: await readPondRow(db),
+          statementResults,
+        };
       }
       if (proc) {
         // Another instance recorded this requestId first; its write
         // is the one that applied. Replay it.
         checkProcessedMatch(proc, opts.action, opts.argsText);
-        return { outcome: "replay", stored: parseStoredResponse(proc.responseText) };
+        return {
+          outcome: "replay",
+          stored: parseStoredResponse(proc.responseText),
+        };
       }
-      // No record: the version guard rejected the whole batch.
-    } else if (plan.pondSet) {
-      const fresh = await readPondRow(db);
-      if (fresh.writeNonce === nonce) {
-        return { outcome: "applied", plan, nonce, storedText, row: fresh };
-      }
-      // Version had moved; every guarded statement no-oped.
+      // No record and nothing inserted: retry against fresh state.
     } else {
       // No requestId, no pond row: the caller statements ran as the
-      // batch (mark-seen counts its own rows via seen_nonce).
-      const fresh = await readPondRow(db);
-      return { outcome: "applied", plan, nonce, storedText, row: fresh };
+      // batch (mark-seen counts its own RETURNING rows).
+      return {
+        outcome: "applied",
+        plan,
+        nonce,
+        storedText,
+        row: await readPondRow(db),
+        statementResults,
+      };
     }
 
     if (attempt < maxAttempts) {

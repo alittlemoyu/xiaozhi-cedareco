@@ -10,19 +10,19 @@ import { and, eq, isNull, lte, sql } from "drizzle-orm";
 import { createPond, type Pond } from "./pond";
 import { diffDays, runAutoAdvance, type AwayEntryDraft } from "./autoAdvance";
 import {
-  mapHumanPayload,
-  scrubDeep,
-  scrubText,
-  type HumanAction,
+mapHumanPayload,
+scrubDeep,
+scrubText,
+type HumanAction,
 } from "./guards";
 import {
-  wrapStored,
-  POND_ID,
-  type AbortPlan,
-  type CommitResult,
-  type PondDb,
-  type PondRow,
-  type WritePlan,
+wrapStored,
+POND_ID,
+type AbortPlan,
+type CommitResult,
+type PondDb,
+type PondRow,
+type WritePlan,
 } from "./writeCore";
 import * as schema from "./schema";
 
@@ -229,7 +229,12 @@ export function markSeenPlan(
               lte(schema.awayLog.id, maxId),
               g.processedGuard,
             ),
-          ),
+          )
+          // The rows this update itself marked, handed back with the
+          // batch: finalizeMarkSeen counts these instead of reading
+          // seen_nonce back afterwards, when a concurrent prune may
+          // already have removed the marked rows.
+          .returning({ id: schema.awayLog.id }),
       ],
     };
   };
@@ -237,19 +242,21 @@ export function markSeenPlan(
 
 /**
  * After a mark-seen batch applies, count exactly the rows it marked
- * (a concurrent marker may have taken some first) and correct the
- * stored planned count so replays report the real number.
+ * (a concurrent marker may have taken some first) from the update's
+ * own RETURNING rows, and correct the stored planned count so
+ * replays report the real number. Counting by reading seen_nonce
+ * back would undercount if a concurrent auto-advance prune removed
+ * the marked rows before the count ran.
  */
 export async function finalizeMarkSeen(
   db: PondDb,
   result: Extract<CommitResult<{ planned: number }>, { outcome: "applied" }>,
   requestId: string | undefined,
 ): Promise<number> {
-  const markedRows = await db
-    .select({ id: schema.awayLog.id })
-    .from(schema.awayLog)
-    .where(eq(schema.awayLog.seenNonce, result.nonce));
-  const marked = markedRows.length;
+  const returning = result.statementResults[0];
+  const marked = Array.isArray(returning)
+    ? returning.length
+    : result.plan.data.planned;
   if (requestId && marked !== result.plan.data.planned) {
     try {
       await db

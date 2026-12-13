@@ -17,9 +17,11 @@ export const pond = sqliteTable("pond", {
   version: integer("version").notNull().default(0),
   // Identity of the last committed pond write (see writeCore): every
   // pond-touching batch stamps a fresh nonce under its version guard,
-  // so the writer can prove after the batch that its own update — not
-  // a concurrent instance's bump to the same version — is the one
-  // that landed. Null until the first write after this column exists.
+  // and the writer proves its update landed from that conditional
+  // update's own RETURNING row carrying this nonce — never by
+  // reading the latest value back, which a concurrent writer may
+  // already have overwritten. Null until the first write after this
+  // column exists.
   writeNonce: text("write_nonce"),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
     .notNull()
@@ -57,9 +59,10 @@ export const awayLog = sqliteTable("away_log", {
   kind: text("kind", { enum: ["advance", "paused"] }).notNull(),
   text: text("text").notNull(),
   seenAt: integer("seen_at", { mode: "timestamp_ms" }),
-  // Nonce of the markAwayLogSeen write that marked this entry, so the
-  // writer can count exactly the rows its own batch marked even when
-  // another instance marks concurrently.
+  // Nonce of the markAwayLogSeen write that marked this entry, kept
+  // for traceability. The marked count itself comes from that
+  // update's RETURNING rows, not from reading this column back (a
+  // concurrent prune could remove the rows before a count).
   seenNonce: text("seen_nonce"),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()

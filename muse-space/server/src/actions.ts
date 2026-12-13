@@ -18,14 +18,14 @@ import { asc, eq, isNull } from "drizzle-orm";
 import { createPond, type Pond } from "./pond";
 import { commitWrite, POND_ID, type PondRow } from "./writeCore";
 import {
-  autoAdvancePlan,
-  commandPlan,
-  finalizeMarkSeen,
-  humanHelpPlan,
-  markSeenPlan,
-  restore,
-  setPondNamePlan,
-  type AutoAdvanceData,
+autoAdvancePlan,
+commandPlan,
+finalizeMarkSeen,
+humanHelpPlan,
+markSeenPlan,
+restore,
+setPondNamePlan,
+type AutoAdvanceData,
 } from "./pondWrites";
 import {
 blockedSegment,
@@ -39,8 +39,9 @@ import * as schema from "./schema";
 // only serializes this instance, so cross-instance safety lives in
 // ./writeCore: each write plans against a fresh row, commits as one
 // fully guarded batch (idempotency record + side statements + version-
-// conditional pond update), proves success by nonce read-back, and on
-// version conflict reloads and re-plans — a conflicted batch leaves no
+// conditional pond update), proves success from the conditional
+// update's own RETURNING row, and on version conflict reloads and
+// re-plans — a conflicted batch leaves no
 // side effects, and a duplicate requestId replays instead of applying
 // twice, even across instances.
 // ---------------------------------------------------------------------------
