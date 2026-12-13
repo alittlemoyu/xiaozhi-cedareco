@@ -1,0 +1,8 @@
+{
+  "description": "A living pond ecosystem space for Yunzhi to observe and tend, with Moyu as a visiting helper during disasters.",
+  "entry": "client/dist/index.html",
+  "name": "小芷的小池塘",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "xiao-zhi-de-xiao-chi-tang"
+}

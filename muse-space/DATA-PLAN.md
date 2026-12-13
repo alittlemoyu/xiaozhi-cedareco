@@ -1,0 +1,27 @@
+# Data Plan
+
+## Context provenance
+- `只需要拿 ts/pond.ts，接入说明看 ts/README.md，里面没有剧透。源码和测试就别偷看啦。`（云兰经墨羽转交；引擎只按 README 接入，盲玩不剧透）
+- `界面藏评分，时间由我观察推进，你灾害时能帮忙、帮忙不推进时间，结果等我下次到池边才告诉我。六个小游戏后搬`（云芷本人决定；评分过滤、人类协作区、小游戏本版不做）
+- `都在书桌上，你观察池塘有了感悟或者新发现就去直接写到书桌的书里`（观察笔记不进本空间，页面只留一句提示）
+- 布置细节 1-9（云芷本人定的规格：vendoring、单池存档、随机种子+上海日期、串行保存、actions 形状、页面布置、验证方式）
+
+## Tested sources
+### alittlemoyu/xiaozhi-cedareco ts/README.md + ts/pond.ts（用户 fork 的公开仓库）
+**Used by**: 服务端引擎模块 vendoring（构建时取文件原样放入 server，运行时不联网）
+**Test command**: `curl -sL https://raw.githubusercontent.com/alittlemoyu/xiaozhi-cedareco/main/ts/README.md` 与 pond.ts 下载到 /tmp 后用 bun 探针实例化（未读源码）
+**Sample output**: pond.ts 623149 字节；README 给出 `createPond(seed[, 'YYYY-MM-DD'])`、`command/state/codex/folio/annals/species/humanAction/save` 入口，PolyForm Noncommercial 1.0.0、署名南山君。探针（测试种子）确认：state() 含 day/season/year/weather/environment{water_temp,dissolved_oxygen{value,trend},light,nutrients,detritus,turbidity}/populations[5 营养级，物种含 ??? 掩码]/settlers/disasters{active_weather,invasion,water_hyacinth_cover,biological}/flags{ice_on 等}/pending_choice{description,options}/observe_text，并含 score/comment 须过滤；command 文本尾部嵌 JSON（含 pond_score）且 status 含「池塘评分」行，返回前必须 scrub；gaze/help 不推进天数；humanAction 无灾害时返回 {ok:false,error:'not_active',message} 且不推进；payload {amount:n} 可用（绿潮 skim_algae 实测 ok）；codex 物种未出现为 ???、含 achievements（UI 与返回中过滤，不搞成就）；folio 含 species/creation_roster/undiscovered_clues/settlers/visitors/events/disasters；annals {total,timeline:string[]}；save() JSON 约 1.8KB 起、createPond(JSON.parse(saved), date) 可恢复。
+**Processing**: pond.ts 原样 vendoring 到 server/src/pond.ts（不改写）；仅服务端 import，不进客户端 bundle。所有 action 返回与 UI 过滤 score/comment/achievements，scrub 文本中的评分行与尾部 JSON；export/import_save/new 指令在服务端拦截（防存档外泄与正式池被重置）。灾害→协作按钮映射按 disasters/flags 实际字段：invasion 含巴西龟→expel_turtle、福寿螺→catch_snail、鼠→hunt_rat、水葫芦或 water_hyacinth_cover>0→pull_hyacinth，biological 含绿潮→skim_algae，flags.ice_on→crack_ice。
+
+## Long-term data behavior
+- **Refresh policy**: 无定时刷新；时间只由云芷指令推进，人类协作不推进。
+- **Growth**: 单行正式池塘存档（save 快照 JSON 文本原样存、pondName、种子、创建上海日期、updated_at）；年鉴/万物志随引擎存档生长。
+- **Ordering**: 年鉴按引擎 timeline 顺序展示（最新在下或可滚动）；种群按营养级分组。
+- **Time semantics**: 池塘天数是游戏内时间；创建日期用 Asia/Shanghai 的 YYYY-MM-DD 记录并在每次恢复实例时传回 createPond 第二参数。
+- **Concurrency**: command/humanHelp 经服务端串行队列执行、执行后立即保存；客户端提交中禁用按钮防双击。
+
+## Rejected approaches
+- **Tried**: 轻量自研仿品引擎
+  **Why rejected**: 云芷明确选原汁原味版盲玩；自研规则她心里有数就不是养池塘。
+- **Tried**: 把 pond.ts 放客户端或暴露完整存档/导出
+  **Why rejected**: 623KB 且含全部参数，破坏盲玩；引擎只在服务端，export/import/new 拦截。
